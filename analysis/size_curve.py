@@ -11,7 +11,7 @@ import style as S
 
 FULL = 118
 SIZES = [15, 30, 60, FULL]
-SEEDS = [0, 1, 2]
+SEEDS = list(range(10))     # upper bound; each size uses the draws that exist for both arms
 ARMS = ['frozen_attn', 'last4_mean', 'frozen_mean']
 LABEL = {'frozen_attn': 'Frozen + attention (0.07 M)',
          'last4_mean': 'Last-4 + mean pooling (50 M)',
@@ -41,8 +41,7 @@ def load_last4():
         for s in SEEDS:
             fs = glob.glob(str(S.DATA / f'amdsd_preds/preds_{arm}_f*_s{s}.npz'))
             if not fs:
-                print(f'  missing: {arm} seed {s} — skipped')
-                continue
+                continue                      # draws are discovered, not assumed
             # a partly-failed array task would otherwise be averaged silently, and a
             # 3-fold ensemble is not comparable with the 5-fold ones it is plotted against
             if len(fs) != 5:
@@ -84,7 +83,7 @@ def load_frozen_full_pool():
         if not avail:
             return None, {}
         for c in S.CLASSES:
-            for s in SEEDS:
+            for s in avail if how == 'attn' else [0, 1, 2]:
                 # mean pooling is a deterministic logistic fit and the full-pool
                 # subset does not depend on the seed, so its single run stands for
                 # every seed; the attention arm genuinely varies and is read per seed
@@ -110,13 +109,25 @@ def load_frozen(pattern):
     print(f'  frozen: {len(fs)} file(s) — ' + ', '.join(Path(f).name for f in fs))
     R = (pd.concat([pd.read_csv(f) for f in fs], ignore_index=True)
            .drop_duplicates(['arm', 'n_patients', 'seed', 'cls'], keep='last'))
-    # a size is usable only if every cell ran: 2 pools x 3 classes x 3 seeds
-    want = 2 * len(S.CLASSES) * len(SEEDS)
-    have = R.groupby('n_patients').size()
-    for n, k in have.items():
+    # a draw is usable only if every cell of it ran: 2 pools x 3 classes. Sizes may
+    # carry different numbers of draws (10 at n=15/30, 3 at n=60), so completeness is
+    # checked per (size, draw), not per size.
+    want = 2 * len(S.CLASSES)
+    have = R.groupby(['n_patients', 'seed']).size()
+    for (n, s), k in have.items():
         if k < want:
-            print(f'  n={n}: {k}/{want} rows — incomplete, dropped')
-    R = R[R.n_patients.isin(have[have == want].index)]
+            print(f'  n={n} seed {s}: {k}/{want} rows — incomplete draw, dropped')
+    ok = set(have[have == want].index)
+    R = R[[(n, s) in ok for n, s in zip(R.n_patients, R.seed)]]
+    # every row must come from the post-fix selection; a pre-fix CSV left in the glob
+    # would otherwise be silently mixed in (they carry PED L=32 and SRF 55 epochs)
+    sel = pd.read_csv(S.ROOT / 'results/attn_tuned.csv')
+    modal = {c: int(sel[sel.cls == c].L.mode().iloc[0]) for c in S.CLASSES}
+    bad = R[R.L != R.cls.map(modal)]
+    if len(bad):
+        raise SystemExit(f'{len(bad)} frozen rows do not use the attn_tuned.csv selection '
+                         f'(pre-fix CSV still in the glob?) — move results/'
+                         f'size_curve_frozen.csv aside before analysing')
 
     P = {}
     for _, r in R.iterrows():
@@ -207,6 +218,23 @@ def main():
                               lo=lo, hi=hi, p=p, n_seeds=len(sd)))
             print(f'{c:<5}{n:>5}{ma:>8.3f}{mb:>8.3f}'
                   f'{tests[-1]["delta"]:>+9.3f}{f"[{lo:+.3f},{hi:+.3f}]":>20}{p:>8.3f}')
+    # one row per (class, size, draw): the within-draw contrast and what the draw held,
+    # so a sign that depends on the draw's composition can be seen rather than averaged
+    draws = []
+    for c in S.CLASSES:
+        yt = y_all[f'label_{c}'].values
+        for (arm, n, s, cc), a_ in P.items():
+            if arm != 'frozen_attn' or cc != c or ('last4_mean', n, s, c) not in P:
+                continue
+            b_ = P[('last4_mean', n, s, c)]
+            m_ = P.get(('frozen_mean', n, s, c))
+            draws.append(dict(cls=c, n_patients=n, seed=s,
+                              attn=AP(yt, a_), last4=AP(yt, b_),
+                              mean=None if m_ is None else AP(yt, m_),
+                              delta=AP(yt, a_) - AP(yt, b_)))
+    pd.DataFrame(draws).sort_values(['cls', 'n_patients', 'seed']).to_csv(
+        S.ROOT / 'results/size_curve_draws.csv', index=False)
+
     T = pd.DataFrame(tests)
     if len(T):
         T['holm'] = S.holm(T.p.values)
@@ -220,9 +248,11 @@ def main():
     h, l = axes[0].get_legend_handles_labels()
     fig.legend(h, l, loc='lower center', ncol=3, frameon=False,
                bbox_to_anchor=(0.5, 0.055), handlelength=2.0, columnspacing=1.4)
+    k = R[R.arm == 'frozen_attn'].groupby('n_patients').seed.nunique()
+    draws = ', '.join(f'{int(v)} at n={int(n)}' for n, v in k.items())
     fig.text(0.5, 0.005, 'Test set fixed at 20 patients / 440 scans throughout; '
-             'bands are ±1 SD over 3 seeds', ha='center', fontsize=7.5,
-             color='#666666')
+             f'bands are ±1 SD over patient draws ({draws})', ha='center',
+             fontsize=7.5, color='#666666')
     S.save(fig, 'size_curve', sub='report')
     print(f'\n-> {a.out}, size_curve_tests.csv')
 
